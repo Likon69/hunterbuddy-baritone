@@ -71,6 +71,7 @@ import java.util.Queue;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
 import static baritone.utils.BaritoneMath.fastCeil;
@@ -96,6 +97,8 @@ public final class ElytraBehavior implements Helper {
      * Only the path search uses it; raytraces and {@link #passable} stay on {@link #npfContext}.
      */
     final NetherPathfinderContext corridorContext;
+    private final BastionRouting bastionRouting;
+    private volatile boolean destroyed;
     /** Chunks currently masked solid in {@link #corridorContext} for being outside the corridor. Game thread only. */
     private final LongOpenHashSet maskedKeys = new LongOpenHashSet();
     /**
@@ -201,12 +204,6 @@ public final class ElytraBehavior implements Helper {
         this.solverExecutor = Executors.newSingleThreadExecutor();
 
         this.npfContext = npf;
-        // Same seed as the main context: with elytraPredictTerrain on, a chunk the client has not received is
-        // generated from it, and the two contexts must not disagree about what is there.
-        this.corridorContext = process.hasCorridor() && Baritone.settings().elytraCorridor.value
-                ? new NetherPathfinderContext(npf.getSeed(), null, ctx.world())
-                : null;
-
         if (ctx.world().dimension() == Level.NETHER) {
             this.pathFinder = Baritone.settings().elytraAllowAboveRoof.value && Baritone.settings().elytraAllowAboveBuildLimit.value
                     ? new BuildLimitPathFinder(ctx, npfContext)
@@ -214,6 +211,16 @@ public final class ElytraBehavior implements Helper {
         } else {
             this.pathFinder = Baritone.settings().elytraAllowAboveBuildLimit.value ? new BuildLimitPathFinder(ctx, npfContext) : npfContext;
         }
+        // Same seed as the main context: with elytraPredictTerrain on, a chunk the client has not received is
+        // generated from it, and the two contexts must not disagree about what is there.
+        final boolean avoidBastions = Baritone.settings().elytraBastionAvoidance.value && this.pathFinder == this.npfContext;
+        this.corridorContext = process.hasCorridor() && Baritone.settings().elytraCorridor.value
+                ? new NetherPathfinderContext(npf.getSeed(), null, ctx.world())
+                : null;
+        final Vec3 goal = Vec3.atCenterOf(this.destination);
+        this.bastionRouting = !avoidBastions ? BastionRouting.inert(ctx, process, goal)
+                : this.corridorContext != null ? BastionRouting.fenced(ctx, process, goal, this.corridorContext, this::feedCorridor)
+                : BastionRouting.shared(ctx, process, goal, npf);
     }
 
     public final class PathManager {
@@ -493,7 +500,11 @@ public final class ElytraBehavior implements Helper {
                     ? this.search(src, dst).thenApply(UnpackedSegment::from)
                     : ElytraBehavior.this.pathFinder.pathFindAsync(src, dst))
                     .thenApply(operator)
-                    .thenAcceptAsync(this::setPath, ctx.minecraft()::execute);
+                    .thenAcceptAsync(segment -> {
+                        if (!ElytraBehavior.this.destroyed) {
+                            this.setPath(segment);
+                        }
+                    }, ctx.minecraft()::execute);
         }
 
         /**
@@ -562,10 +573,25 @@ public final class ElytraBehavior implements Helper {
             final boolean x4 = Baritone.settings().elytraPathNodeSize.value >= 4 && !Baritone.settings().elytraAllowTightSpaces.value;
             final boolean adaptive = Baritone.settings().elytraPathNodeAdaptive.value;
             final NetherPathfinderContext corridor = ElytraBehavior.this.corridorContext;
-            if (corridor == null || !process.hasCorridor() || !Baritone.settings().elytraCorridor.value) {
+            final boolean fenced = corridor != null && process.hasCorridor() && Baritone.settings().elytraCorridor.value;
+            final BastionSearch zones = ElytraBehavior.this.bastionRouting.begin(src, dst, fenced, PathManager::isStub, PathManager::unwrap);
+            if (!fenced && zones == null) {
                 return this.searchIn(ElytraBehavior.this.npfContext, "full map", src, dst, x4, adaptive);
             }
-            ElytraBehavior.this.corridorAdmit(src);
+            if (fenced) {
+                ElytraBehavior.this.corridorAdmit(src);
+            }
+            final Supplier<CompletableFuture<PathSegment>> plain = () -> fenced ? this.corridorThenFullMap(corridor, src, dst, x4, adaptive)
+                    : this.searchIn(ElytraBehavior.this.npfContext, "full map", src, dst, x4, adaptive);
+            if (zones != null) {
+                return zones.run(() -> this.searchIn(ElytraBehavior.this.bastionRouting.context(), fenced ? "corridor" : "bastion", src, dst, x4, adaptive),
+                        () -> this.searchIn(ElytraBehavior.this.npfContext, "full map", src, dst, x4, adaptive), plain);
+            }
+            return plain.get();
+        }
+
+        private CompletableFuture<PathSegment> corridorThenFullMap(final NetherPathfinderContext corridor, final BlockPos src,
+                                                                   final BlockPos dst, final boolean x4, final boolean adaptive) {
             // handle() sees both outcomes of the corridor search and nothing else. An exceptionallyCompose chained
             // after a thenCompose fallback would also catch the fallback's own failure and run it a second time.
             return this.searchIn(corridor, "corridor", src, dst, x4, adaptive)
@@ -794,7 +820,8 @@ public final class ElytraBehavior implements Helper {
                 if (ElytraBehavior.this.clearView(ctx.playerFeetAsVec(), this.path.getVec(i), false) || ElytraBehavior.this.clearView(ctx.playerHead(), this.path.getVec(i), false)) {
                     canSeeAny = true;
                 }
-                if (!ElytraBehavior.this.clearView(this.path.getVec(i), this.path.getVec(i + 1), false)) {
+                if (!ElytraBehavior.this.clearView(this.path.getVec(i), this.path.getVec(i + 1), false)
+                        || ElytraBehavior.this.bastionRouting.blocks(this.path.getVec(i), this.path.getVec(i + 1), ctx.player().tickCount, 40)) {
                     // obstacle. where do we return to pathing?
                     // if the end of render distance is closer to goal, then that's fine, otherwise we'd be "digging our hole deeper" and making an already bad backtrack worse
                     OptionalInt rejoinMainPathAt;
@@ -994,6 +1021,7 @@ public final class ElytraBehavior implements Helper {
 
     public void onBlockChange(BlockChangeEvent event) {
         this.npfContext.queueBlockUpdate(event);
+        this.bastionRouting.blockChanged(event);
         // Only for a chunk inside the corridor: a masked chunk is solid on purpose, and applying a block update
         // to it would carve real air into the wall.
         if (this.corridorContext != null && process.corridorContains(event.getChunkPos().toLong())) {
@@ -1007,6 +1035,7 @@ public final class ElytraBehavior implements Helper {
      */
     private void feedCorridor(final LevelChunk chunk) {
         if (this.corridorContext == null) {
+            this.bastionRouting.feed(chunk);
             return;
         }
         final ChunkPos pos = chunk.getPos();
@@ -1123,6 +1152,8 @@ public final class ElytraBehavior implements Helper {
     }
 
     public void destroy() {
+        this.destroyed = true;
+        this.bastionRouting.close();
         if (this.solver != null) {
             this.solver.cancel(true);
         }
@@ -1181,6 +1212,7 @@ public final class ElytraBehavior implements Helper {
                 this.fireworkHoldNote = 0;
             }
         }
+        this.bastionRouting.tick();
         if (npfContext.tryAcquireReadLock()) {
             try {
                 this.onTick0();
@@ -1198,6 +1230,7 @@ public final class ElytraBehavior implements Helper {
             final int chunkZ = ctx.player().chunkPosition().z;
             final int cullDistance = Baritone.settings().elytraCacheCullDistance.value;
             this.npfContext.queueCacheCulling(chunkX, chunkZ, cullDistance);
+            this.bastionRouting.culled(chunkX, chunkZ, cullDistance);
             if (this.corridorContext != null) {
                 // The cull erases masked chunks like any other, so forget them here with the native side's
                 // own distance rule (chunk units, squared), or the ring mask would never mask a chunk we
@@ -2345,6 +2378,9 @@ public final class ElytraBehavior implements Helper {
             // at takeoff, the ground - and reporting a collision that wasn't on the flight path (upstream
             // #5047/#5052, #5094).
             final AABB inMotion = hitbox.expandTowards(motion.x, motion.y, motion.z).inflate(0.01);
+            if (!context.ignoreLava && this.bastionRouting.entersZone(inMotion, context.start)) {
+                return stopOnImpact ? displacement : null;
+            }
 
             int xmin = fastFloor(inMotion.minX);
             int xmax = fastCeil(inMotion.maxX);

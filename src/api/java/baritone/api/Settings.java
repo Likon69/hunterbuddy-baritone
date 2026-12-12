@@ -1711,6 +1711,16 @@ public final class Settings {
      */
     public final Setting<Integer> elytraCacheCullDistance = new Setting<>(5000);
 
+    public final Setting<Boolean> elytraBastionAvoidance = new Setting<>(true);
+
+    public final Setting<Boolean> elytraRenderBastionZones = new Setting<>(true);
+
+    public final Setting<Integer> elytraBastionZoneMargin = new Setting<>(4);
+
+    public final Setting<Integer> elytraBastionMergeDistance = new Setting<>(24);
+
+    public final Setting<Integer> elytraBastionMaxZoneSize = new Setting<>(128);
+
     /**
      * Should elytra consider nether brick a valid landing block
      */

@@ -45,6 +45,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
+import java.util.function.LongSupplier;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import static net.minecraft.world.level.chunk.LevelChunkSection.SECTION_SIZE;
@@ -111,6 +112,10 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
     // Published before freeContext so that a path result still sitting in the game thread's task
     // queue turns into a no-op instead of dereferencing memory that is already gone.
     private volatile boolean destroyed;
+    private boolean freed;
+    private volatile int owner;
+    private final java.util.Set<CompletableFuture<Void>> markers = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static final java.util.concurrent.locks.ReentrantLock NATIVE_MEMORY = new java.util.concurrent.locks.ReentrantLock();
     private final long seed;
     // write locked operations
     private final ExecutorService writeExecutor = Executors.newSingleThreadExecutor();
@@ -119,6 +124,7 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
     private final ResourceKey<Level> dimension;
     private final int nativeDim;
     final int minY;
+    private volatile BastionObstacles obstacles;
 
     public NetherPathfinderContext(long seed, Path cache, Level world) {
         this.dimension = world.dimension();
@@ -131,7 +137,8 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
         if (!Baritone.settings().elytraAllowAboveRoof.value && dim == NetherPathfinder.DIMENSION_NETHER) height = Math.min(height, 128);
         this.maxHeight = height;
         this.nativeDim = dim;
-        this.context = NetherPathfinder.newContext(seed, cache != null ? cache.toString() : null, dim, height, Baritone.settings().elytraCustomAllocator.value);
+        final int allocatedHeight = height;
+        this.context = exclusive((LongSupplier) () -> NetherPathfinder.newContext(seed, cache != null ? cache.toString() : null, dim, allocatedHeight, Baritone.settings().elytraCustomAllocator.value));
         this.seed = seed;
     }
 
@@ -157,7 +164,7 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
         this.executeWrite(() -> {
             writeLock.lock();
             try {
-                NetherPathfinder.cullFarChunks(this.context, chunkX, chunkZ, maxDistanceBlocks);
+                exclusive(() -> NetherPathfinder.cullFarChunks(this.context, chunkX, chunkZ, maxDistanceBlocks));
             } finally {
                 writeLock.unlock();
             }
@@ -184,13 +191,76 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
             if (chunk != null) {
                 writeLock.lock();
                 try {
-                    long ptr = NetherPathfinder.allocateAndInsertChunk(this.context, chunk.getPos().x, chunk.getPos().z);
-                    writeChunkData(chunk, ptr);
+                    exclusive(() -> writeChunkData(chunk, NetherPathfinder.allocateAndInsertChunk(this.context, chunk.getPos().x, chunk.getPos().z)));
+                    this.applyObstacles(chunk.getPos().x, chunk.getPos().z);
                 } finally {
                     writeLock.unlock();
                 }
             }
         });
+    }
+
+    void setObstacles(final BastionObstacles obstacles) {
+        this.obstacles = obstacles;
+    }
+
+    public void queueObstacles(final int chunkX, final int chunkZ) {
+        this.executeWrite(() -> {
+            writeLock.lock();
+            try {
+                this.applyObstacles(chunkX, chunkZ);
+            } finally {
+                writeLock.unlock();
+            }
+        });
+    }
+
+    public CompletableFuture<Void> whenWritten() {
+        final CompletableFuture<Void> done = new CompletableFuture<>();
+        this.markers.add(done);
+        try {
+            this.writeExecutor.execute(() -> {
+                this.markers.remove(done);
+                done.complete(null);
+            });
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            this.markers.remove(done);
+            done.complete(null);
+        }
+        return done;
+    }
+
+    void renounce() {
+        this.owner++;
+    }
+
+    private static void exclusive(final Runnable body) {
+        NATIVE_MEMORY.lock();
+        try {
+            body.run();
+        } finally {
+            NATIVE_MEMORY.unlock();
+        }
+    }
+
+    private static long exclusive(final LongSupplier body) {
+        NATIVE_MEMORY.lock();
+        try {
+            return body.getAsLong();
+        } finally {
+            NATIVE_MEMORY.unlock();
+        }
+    }
+
+    private void applyObstacles(final int chunkX, final int chunkZ) {
+        final BastionObstacles current = this.obstacles;
+        if (current == null) {
+            return;
+        }
+        final long ptr = NetherPathfinder.getChunk(this.context, chunkX, chunkZ);
+        if (ptr != 0) {
+            exclusive(() -> current.writeInto(ptr, chunkX, chunkZ, this.minY, this.maxHeight));
+        }
     }
 
     /**
@@ -203,7 +273,7 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
         this.executeWrite(() -> {
             writeLock.lock();
             try {
-                NetherPathfinder.insertChunkData(this.context, chunkX, chunkZ, this.nativeDim == NetherPathfinder.DIMENSION_OVERWORLD ? ALL_SOLID_OVERWORLD : ALL_SOLID_OTHER);
+                exclusive(() -> NetherPathfinder.insertChunkData(this.context, chunkX, chunkZ, this.nativeDim == NetherPathfinder.DIMENSION_OVERWORLD ? ALL_SOLID_OVERWORLD : ALL_SOLID_OTHER));
             } finally {
                 writeLock.unlock();
             }
@@ -219,7 +289,8 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
         this.executeWrite(() -> {
             writeLock.lock();
             try {
-                NetherPathfinder.insertChunkData(this.context, chunkX, chunkZ, this.nativeDim == NetherPathfinder.DIMENSION_OVERWORLD ? ALL_AIR_OVERWORLD : ALL_AIR_OTHER);
+                exclusive(() -> NetherPathfinder.insertChunkData(this.context, chunkX, chunkZ, this.nativeDim == NetherPathfinder.DIMENSION_OVERWORLD ? ALL_AIR_OVERWORLD : ALL_AIR_OTHER));
+                this.applyObstacles(chunkX, chunkZ);
             } finally {
                 writeLock.unlock();
             }
@@ -239,7 +310,9 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
                     if (pos.getY() < 0 || pos.getY() >= 384) return;
                     // any of the three airs, the same test writeChunkData makes
                     boolean isSolid = !pair.second().isAir();
-                    Octree.setBlock(ptr, pos.getX() & 15, pos.getY(), pos.getZ() & 15, isSolid);
+                    final BastionObstacles current = this.obstacles;
+                    if (!isSolid && current != null && current.covers(pair.first().getX(), pair.first().getY(), pair.first().getZ())) return;
+                    exclusive(() -> Octree.setBlock(ptr, pos.getX() & 15, pos.getY(), pos.getZ() & 15, isSolid));
                 });
             } finally {
                 writeLock.unlock();
@@ -260,6 +333,7 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
     public CompletableFuture<PathSegment> pathFindAsync(final BlockPos src, final BlockPos dst, final boolean atLeastX4) {
         final BlockPos adjustedSrc = src.below(minY);
         final BlockPos adjustedDst = dst.below(minY);
+        final int issued = this.owner;
         boolean generate = Baritone.settings().elytraPredictTerrain.value && this.dimension == Level.NETHER;
         Lock l = generate ? writeLock : readLock;
         ExecutorService exec = generate ? writeExecutor : readExecutor;
@@ -267,6 +341,9 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
             return CompletableFuture.supplyAsync(() -> {
                 if (this.destroyed) {
                     throw new PathCalculationException("Pathfinder context destroyed");
+                }
+                if (issued != this.owner) {
+                    throw new PathCalculationException("Pathfinder context changed owner");
                 }
                 l.lock();
                 try {
@@ -282,7 +359,7 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
                             8.0 // fakeChunkCost
                     );
                     if (segment == null) {
-                        throw new PathCalculationException("Path calculation failed");
+                        throw new PathCalculationException("Path calculation failed: the solver returned no segment from " + src + " to " + dst + (generate ? " (terrain prediction on)" : " (unloaded chunks counted as air)"));
                     }
                     return this.toWorldY(segment);
                 } finally {
@@ -451,6 +528,8 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
         // Ignore anything that was queued up, just shutdown the executor
         this.readExecutor.shutdownNow();
         this.writeExecutor.shutdownNow();
+        this.markers.forEach(marker -> marker.complete(null));
+        this.markers.clear();
 
         boolean terminated;
         try {
@@ -478,8 +557,13 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
     public void free() {
         this.writeLock.lock();
         try {
+            if (this.freed || !this.writeExecutor.isTerminated() || !this.readExecutor.isTerminated()) {
+                this.destroyed = true;
+                return;
+            }
+            this.freed = true;
             this.destroyed = true;
-            NetherPathfinder.freeContext(this.context);
+            exclusive(() -> NetherPathfinder.freeContext(this.context));
         } finally {
             this.writeLock.unlock();
         }

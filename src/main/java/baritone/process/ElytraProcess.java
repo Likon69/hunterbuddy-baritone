@@ -86,6 +86,8 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
     private Goal goal;
     private ElytraBehavior behavior;
     private NetherPathfinderContext npfContext;
+    private BastionMirror bastionMirror;
+    private final BastionAvoidance bastions = new BastionAvoidance(ctx, this::getPath);
     private ResourceKey<Level> npfDimension;
     private boolean predictingTerrain;
     /**
@@ -488,6 +490,7 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
     private ElytraProcess(Baritone baritone) {
         super(baritone);
         baritone.getGameEventHandler().registerEventListener(this);
+        baritone.getGameEventHandler().registerEventListener(this.bastions);
     }
 
     public static IElytraProcess create(final Baritone baritone) {
@@ -2940,6 +2943,10 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
         this.setPathCorridor(new long[0], 0);
     }
 
+    public BastionAvoidance bastions() {
+        return this.bastions;
+    }
+
     /**
      * @return Whether a corridor is currently set. Public because the behavior that consumes it lives in another
      *         package; a volatile read, safe from any thread.
@@ -3198,7 +3205,7 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
      * candidate's footprint is as good a bastion signal as a piglin brute — see
      * {@link #bastionRejectionReason}, which checks both.
      */
-    private static final Set<Block> BASTION_BLOCKS = Set.of(
+    public static final Set<Block> BASTION_BLOCKS = Set.of(
         Blocks.POLISHED_BLACKSTONE_BRICKS, Blocks.CRACKED_POLISHED_BLACKSTONE_BRICKS,
         Blocks.CHISELED_POLISHED_BLACKSTONE, Blocks.GILDED_BLACKSTONE,
         Blocks.POLISHED_BLACKSTONE_BRICK_SLAB, Blocks.POLISHED_BLACKSTONE_BRICK_STAIRS,
@@ -3480,7 +3487,37 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
         return this.npfContext;
     }
 
+    public BastionMirror bastionMirror(NetherPathfinderContext npf, boolean create) {
+        if (this.bastionMirror == null && create) {
+            this.bastionMirror = new BastionMirror(ctx, npf);
+        }
+        return this.bastionMirror;
+    }
+
+    public void mirrorChunk(LevelChunk chunk) {
+        if (this.bastionMirror != null) {
+            this.bastionMirror.feed(chunk);
+        }
+    }
+
+    public void mirrorBlocks(BlockChangeEvent event) {
+        if (this.bastionMirror != null) {
+            this.bastionMirror.blockChanged(event);
+        }
+    }
+
+    public void mirrorCull(int chunkX, int chunkZ, int distance) {
+        if (this.bastionMirror != null) {
+            this.bastionMirror.culled(chunkX, chunkZ, distance);
+        }
+    }
+
     private void destroyNpfContextAsync() {
+        final BastionMirror mirror = this.bastionMirror;
+        if (mirror != null) {
+            this.bastionMirror = null;
+            Baritone.getExecutor().execute(mirror::destroy);
+        }
         NetherPathfinderContext npf = this.npfContext;
         if (npf != null) {
             this.npfContext = null;
