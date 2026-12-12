@@ -285,7 +285,7 @@ public final class ElytraBehavior implements Helper {
                             final Throwable cause = ex.getCause();
                             if (cause instanceof PathCalculationException) {
                                 logDirect("Failed to compute path to destination");
-                                FlightLog.log("path: no path to the destination from " + from);
+                                FlightLog.log("path: no path to the destination from " + from + ", cause: " + cause.getMessage());
                             } else {
                                 logUnhandledException(cause);
                             }
@@ -323,6 +323,7 @@ public final class ElytraBehavior implements Helper {
                             final Throwable cause = ex.getCause();
                             if (cause instanceof PathCalculationException) {
                                 ElytraBehavior.this.pathFailures.incrementAndGet();
+                                FlightLog.log("path: segment recomputation failed, cause: " + cause.getMessage());
                                 logDirect("Failed to recompute segment");
                                 repackNearPlayer("segment recomputation failed");
                             } else {
@@ -364,6 +365,7 @@ public final class ElytraBehavior implements Helper {
                                 // executor): nothing here may touch ctx.playerFeet(), ctx.world(), or
                                 // pathRecalcSegment. repackNearPlayer hops to the main thread itself; the
                                 // rest just sets fields, read back next tick in attemptNextSegment.
+                                FlightLog.log("path: next segment computation failed, cause: " + cause.getMessage());
                                 repackNearPlayer("next segment computation failed");
                                 ElytraBehavior.this.pathFailures.incrementAndGet();
                                 if (pathStart.distanceSq(ElytraBehavior.this.destination) <= 48 * 48) {
@@ -504,7 +506,7 @@ public final class ElytraBehavior implements Helper {
             if (leg == null) {
                 return this.path0(src, destinationFixed(), operator);
             }
-            return this.path0(src, leg, segment -> operator.apply(segment.unfinished()));
+            return this.path0(src, moveToAir(leg), segment -> operator.apply(segment.unfinished()));
         }
 
         /**
@@ -2583,7 +2585,104 @@ public final class ElytraBehavior implements Helper {
     }
 
     private BetterBlockPos destinationFixed() {
-        return fixDestination(this.destination);
+        return moveToAir(fixDestination(this.destination));
+    }
+
+    private static final int DESTINATION_RECHECK_TICKS = 100;
+    private static final int DESTINATION_COLUMN_REACH = 24;
+    private static final int DESTINATION_RING_REACH = 12;
+    private static final int DESTINATION_NETHER_CEILING = 120;
+    private static final int DESTINATION_CUBE = 4;
+    private static final long DESTINATION_BUDGET_NANOS = 50_000_000L;
+    private record Moved(BetterBlockPos to, int tick) {}
+    private final java.util.concurrent.ConcurrentHashMap<BetterBlockPos, Moved> moved = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * The destination the solver aims at: {@code dst} itself unless its block and the one above it are both full solid blocks. The solver
+     * cannot aim into rock, so then the nearest air node cube in an open region ({@link OpenAir}), the farthest
+     * forward since it is the nearest to {@code dst}, never a pocket or another cave (up and down the column, then in
+     * rings around it, under the Nether roof). A destination in air, or on uneven ground, stays where it is, even in a small room, and a
+     * landing (appended destination) is never moved, so precise landings and surface flight are unchanged. Judged on
+     * the game thread from loaded chunks only, kept for {@link #DESTINATION_RECHECK_TICKS}; a destination in unloaded
+     * chunks stays as it is; the search gives up after {@link #DESTINATION_BUDGET_NANOS}.
+     */
+    private BetterBlockPos moveToAir(BetterBlockPos dst) {
+        if (this.appendDestination) {
+            return dst;
+        }
+        final Moved kept = this.moved.get(dst);
+        if (!ctx.minecraft().isSameThread()) {
+            return kept != null ? kept.to() : dst;
+        }
+        final int now = ctx.player().tickCount;
+        if (kept != null && now >= kept.tick() && now - kept.tick() < DESTINATION_RECHECK_TICKS) {
+            return kept.to();
+        }
+        final long began = System.nanoTime();
+        final BetterBlockPos found = nearestOpenAir(dst, began);
+        if (!found.equals(dst) && (kept == null || !found.equals(kept.to()))) {
+            FlightLog.log("destination moved from " + dst + " to " + found + ", the solver cannot aim into solid rock (" + (System.nanoTime() - began) / 1_000_000 + " ms)");
+        }
+        if (this.moved.size() >= 8) {
+            this.moved.clear();
+        }
+        this.moved.put(dst, new Moved(found, now));
+        return found;
+    }
+
+    private BetterBlockPos nearestOpenAir(BetterBlockPos dst, long began) {
+        if (!ctx.world().isLoaded(dst) || !fullSolid(dst) || !fullSolid(dst.above())) {
+            return dst;
+        }
+        final boolean nether = ctx.world().dimension() == Level.NETHER;
+        final OpenAir open = new OpenAir(ctx);
+        for (int ring = 0; ring <= DESTINATION_RING_REACH; ring++) {
+            for (int dx = -ring; dx <= ring; dx++) {
+                for (int dz = -ring; dz <= ring; dz++) {
+                    if (Math.max(Math.abs(dx), Math.abs(dz)) != ring) {
+                        continue;
+                    }
+                    if (System.nanoTime() - began > DESTINATION_BUDGET_NANOS) {
+                        return dst;
+                    }
+                    final int x = dst.x + dx;
+                    final int z = dst.z + dz;
+                    if (!ctx.world().isLoaded(new BlockPos(x, dst.y, z))) {
+                        continue;
+                    }
+                    for (int offset = 0; offset <= 2 * DESTINATION_COLUMN_REACH; offset++) {
+                        final int y = dst.y + ((offset & 1) == 0 ? offset / 2 : -(offset + 1) / 2);
+                        if (nether && y + DESTINATION_CUBE >= DESTINATION_NETHER_CEILING) {
+                            continue;
+                        }
+                        if (airCube(x, y, z) && open.isOpen(x, y, z)) {
+                            return new BetterBlockPos(x, y, z);
+                        }
+                    }
+                }
+            }
+        }
+        return dst;
+    }
+
+    private boolean fullSolid(BlockPos pos) {
+        return ctx.world().isLoaded(pos) && ctx.world().getBlockState(pos).isCollisionShapeFullBlock(ctx.world(), pos);
+    }
+
+    private boolean airCube(int x, int y, int z) {
+        final BlockPos.MutableBlockPos mut = new BlockPos.MutableBlockPos();
+        for (int dy = 0; dy < DESTINATION_CUBE; dy++) {
+            for (int dx = 0; dx < DESTINATION_CUBE; dx++) {
+                for (int dz = 0; dz < DESTINATION_CUBE; dz++) {
+                    mut.set(x + dx, y + dy, z + dz);
+                    if (y + dy < ctx.world().getMinY() || y + dy >= ctx.world().getMaxY() || !ctx.world().isLoaded(mut)
+                            || !MovementHelper.fullyPassable(ctx, mut)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
     }
 
     public boolean raytrace(double startX, double startY, double startZ, double endX, double endY, double endZ) {
