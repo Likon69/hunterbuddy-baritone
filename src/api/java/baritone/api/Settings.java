@@ -1635,6 +1635,10 @@ public final class Settings {
      */
     public final Setting<Integer> elytraLavaWalkOutSeconds = new Setting<>(10);
 
+    public final Setting<Integer> elytraLavaStallTicks = new Setting<>(20);
+
+    public final Setting<Double> elytraLavaStallBlocks = new Setting<>(1.5);
+
     public final Setting<Integer> elytraCirclingSeconds = new Setting<>(5);
 
     /**

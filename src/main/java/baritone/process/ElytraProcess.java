@@ -248,6 +248,7 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
     private static final int LAVA_OUT_GRACE_TICKS = 20;
     /** When the current stay in lava began and when we were last in it, in player ticks; -1 when there is none. */
     private int lavaSinceTick = -1;
+    private final LavaStall lavaStall = new LavaStall();
     private int lavaLastTick = -1;
     /** Where the walk out of the lava is heading, and how close to it the walk has got. */
     private BetterBlockPos lavaExit;
@@ -510,6 +511,9 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
         }
 
         trackLava();
+        if (this.lavaStall.stuck(ctx.player())) {
+            return leaveLavaStall();
+        }
         if (!ctx.player().isFallFlying() && this.state != State.LANDING && this.behavior.holdingForMeal()
                 && (ctx.player().onGround() || ctx.player().isInLava() || ctx.player().isInWater())) {
             this.lavaExitProgressTick++;
@@ -2098,6 +2102,18 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
                     ctx.playerFeet(), (this.lavaLastTick - this.lavaSinceTick) / 20.0));
             this.lavaExit = null;
         }
+    }
+
+    private PathingCommand leaveLavaStall() {
+        final int now = ctx.player().tickCount;
+        FlightLog.log(String.format(Locale.ROOT, "lava: in lava with the elytra open and under %.1f blocks covered in %d ticks, no more rockets, walking out",
+                Baritone.settings().elytraLavaStallBlocks.value, Baritone.settings().elytraLavaStallTicks.value));
+        this.lavaStall.reset();
+        ctx.player().stopFallFlying();
+        ctx.player().connection.send(new ServerboundPlayerCommandPacket(ctx.player(), ServerboundPlayerCommandPacket.Action.START_FALL_FLYING));
+        this.lavaSinceTick = (int) Math.max(0, now - lavaWalkOutTicks());
+        this.lavaLastTick = now;
+        return lavaTakeoff();
     }
 
     private void forgetLava() {
