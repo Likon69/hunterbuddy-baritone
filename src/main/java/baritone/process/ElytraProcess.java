@@ -148,6 +148,9 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
     /** How many spots that search offers the pathfinder at once, and how many columns it is allowed to test. */
     private static final int TAKEOFF_RELOCATE_SPOTS = 8;
     private static final int TAKEOFF_RELOCATE_COLUMN_BUDGET = 400;
+    private static final int TAKEOFF_OPEN_HEIGHT = 8;
+    private static final int TAKEOFF_OPEN_MAX_RISE = 6;
+    private static final int TAKEOFF_OPEN_SEARCH_COLUMNS = 200;
     /**
      * How many times the ladder may walk to spots {@link #findLaunchSpots} measured, on one stretch of ground,
      * before it stops measuring there and walks on instead. A leg towards the goal ends on new ground and starts
@@ -159,16 +162,36 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
     private static final int MAX_DIGS = 4;
     private static final int DIG_HEIGHT = 3;
     /**
-     * How many 48-block legs towards the goal in a row may get nowhere before the ladder admits defeat. A leg
-     * that reaches its point starts the count over. Only a leg that stalls or finds no path counts against it -
-     * one that gets there but has to tunnel through solid ground on the way is not a failure.
+     * How many legs towards a takeoff point nearer the goal in a row may get nowhere before the ladder admits
+     * defeat. A leg that reaches its point starts the count over. Only a leg that stalls or finds no path counts
+     * against it.
      */
     private static final int MAX_ONWARD_LEGS = 3;
     /** How far the relocation search looks on its second, wider pass, and what that pass may spend. */
     private static final int TAKEOFF_RELOCATE_RADIUS_WIDE = 32;
     private static final int TAKEOFF_RELOCATE_COLUMN_BUDGET_WIDE = 1200;
-    /** How far to walk towards the goal when even the wide relocation search has nothing to offer. */
+    /** How far ahead a leg looks for a surface spot to take off from when even the wide relocation search has nothing to offer. */
     private static final int TAKEOFF_WALK_ONWARDS = 48;
+    /** Dig-out legs a takeoff may spend before the ladder admits defeat; only a takeoff that worked resets it. */
+    private static final int MAX_DIG_OUT_LEGS = 4;
+    /** A dig-out target that got nowhere is not offered again within this many blocks. */
+    private static final int DIG_OUT_FAILED_RADIUS = 8;
+    /** In the Nether nothing at or above this height is broken: the bedrock roof starts at 123. */
+    private static final int NETHER_DIG_CEILING = 120;
+    /** The time one tick may spend on the search for a dig-out floor. */
+    private static final long DIG_OUT_TICK_BUDGET_NANOS = 10_000_000L;
+    /** A search that ended on UNKNOWN TERRAIN is not repeated before this many ticks, unless the player has moved. */
+    private static final int DIG_OUT_UNKNOWN_RECHECK_TICKS = 600;
+    /** The search starts over when the player has moved this far from where it began. */
+    private static final int DIG_OUT_RESTART_BLOCKS = 8;
+    /** A dig-out leg that has made no progress for this many ticks is given up on. */
+    private static final int DIG_OUT_NO_PROGRESS_TICKS = 300;
+    /** How often the journal reports a dig-out leg's progress. */
+    private static final int DIG_OUT_PROGRESS_REPORT_TICKS = 60;
+    /** Targets remembered as tried since the last takeoff that worked; the oldest are dropped past this. */
+    private static final int MAX_TRIED_TARGETS = 64;
+    /** Nothing within this many blocks of lava is broken on a dig-out leg. */
+    private static final int DIG_OUT_LAVA_MARGIN = 2;
     /**
      * How long a rung that is walking or climbing may go without getting any closer to its goal before it is
      * abandoned. Progress, not activity: a stall counter that a mere re-plan resets can loop forever on a
@@ -338,6 +361,32 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
     private int onwardLegs;
     /** Whether the walk in progress is a leg towards the goal, rather than a walk to measured spots. */
     private boolean walkingOnwards;
+    /** The walk in progress is a dig-out leg: it may break its way, under {@link BoundedDigCalculationContext}. */
+    private boolean diggingOut;
+    /** Dig-out legs since the last takeoff that worked; see {@link #MAX_DIG_OUT_LEGS}. */
+    private int digOutLegs;
+    /** Dig-out targets that got nowhere since the last takeoff that worked, as {x, z}. */
+    private final ArrayDeque<int[]> failedDigOuts = new ArrayDeque<>();
+    /** The {x, z} the dig-out leg in progress aims for, kept so a leg that gets nowhere can be remembered. */
+    private int[] digOutTarget;
+    /** The tick the dig-out leg in progress started at, for the journal. */
+    private int digOutStartTick;
+    /** The search for a dig-out floor, kept from one tick to the next until it finishes or the player moves away. */
+    private DigOutSearch digSearch;
+    private boolean digStartLogged;
+    /** The destination of the last flight order: the same one sent again does not start the dig-out over. */
+    private BetterBlockPos lastOrderDestination;
+    /** What the last search that found nothing saw: where from, towards what, when, and how it ended. */
+    private BetterBlockPos digFailedAt;
+    private BetterBlockPos digFailedGoal;
+    private int digFailedTick;
+    private DigOutSearch.Status digFailedStatus;
+    private int digSearchLogTick;
+    /** The dig-out leg's progress window: the best distance to its target, where we were, and when either last improved. */
+    private double digProgressBest;
+    private BetterBlockPos digProgressAt;
+    private int digProgressTick;
+    private int digProgressReportTick;
     /**
      * Every rocket a behavior has lit, whichever behavior it was: the process outlives them, and one is rebuilt
      * mid flight to go to a landing spot.
@@ -963,6 +1012,11 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
                 if (this.walkingOnwards) {
                     // a leg that got there: see MAX_ONWARD_LEGS, only legs that get nowhere count
                     this.onwardLegs = 0;
+                    if (this.diggingOut && this.digOutTarget != null) {
+                        rememberTried(this.digOutTarget[0], this.digOutTarget[1]);
+                        logDigOutLeg("reached");
+                    }
+                    this.digOutTarget = null;
                 }
                 FlightLog.log(String.format(Locale.ROOT,
                         "spot: %s, reached by %s, is a new spot; the ladder starts at the top, with %d relocations, %d climbs and %d legs already spent",
@@ -986,13 +1040,19 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
                 walkGotNowhere();
                 return standingTakeoff();
             }
-            if (takeoffNoProgress()) {
+            if (this.diggingOut && this.digOutTarget != null) {
+                final PathingCommand gaveUp = digOutProgress(feet);
+                if (gaveUp != null) {
+                    return gaveUp;
+                }
+            }
+            if (!this.diggingOut && takeoffNoProgress()) {
                 logDirect("Not getting any closer to a spot to take off from, giving up on the walk.");
                 this.goal = null;
                 walkGotNowhere();
                 return standingTakeoff();
             }
-            return new PathingCommand(this.goal, PathingCommandType.SET_GOAL_AND_PATH);
+            return walkCommand();
         }
 
         if (this.state == State.START_FLYING) {
@@ -1283,9 +1343,12 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
      * {@code null} when there is nowhere better within range, or we have already moved twice.
      */
     private PathingCommand walkToLaunch(BetterBlockPos feet, boolean afterCircling) {
+        if (this.digSearch != null) {
+            return continueDigOut(feet);
+        }
         if (ctx.player().tickCount - this.lastRungTick < 40) {
             return this.goal != null
-                    ? new PathingCommand(this.goal, PathingCommandType.SET_GOAL_AND_PATH)
+                    ? walkCommand()
                     : new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
         }
         // Two walks to spots this search measured as launchable, and no more: a spot walked to twice without a
@@ -1309,30 +1372,30 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
             what = "walking to one of " + spots.size() + " spots that will work";
             this.relocations++;
             this.walkingOnwards = false;
+            this.diggingOut = false;
         } else {
-            // Nothing measured as launchable anywhere in range, which in a cave system is perfectly possible:
-            // set off towards the destination on foot and ask again from there. The goal is a compass direction
-            // rather than a place, so the pathfinder digs and bridges however it must - crude, but it keeps the
-            // ladder from getting stuck where a tidier rung would give up.
-            if (this.onwardLegs >= MAX_ONWARD_LEGS) {
-                // see MAX_ONWARD_LEGS: that many legs in a row got nowhere, and the next one would go the same way
-                return null;
+            // see MAX_ONWARD_LEGS: that many legs in a row got nowhere, and the next one would go the same way
+            final Goal onwards = this.onwardLegs < MAX_ONWARD_LEGS ? walkOnwardsGoal(feet) : null;
+            if (onwards != null) {
+                this.goal = onwards;
+                this.onwardLegs++;
+                this.diggingOut = false;
+                what = (afterCircling
+                        ? "the flight here went in circles, walking on towards the goal before taking off again"
+                        : spotsSpent
+                        ? "the spots around here have been tried twice already, walking on towards the goal instead"
+                        : "no spot around here works either, walking on towards the goal to look further")
+                        + " (leg " + this.onwardLegs + " of " + MAX_ONWARD_LEGS + ")";
+            } else {
+                if (this.digOutLegs >= MAX_DIG_OUT_LEGS) {
+                    return null;
+                }
+                this.digSearch = null;
+                return continueDigOut(feet);
             }
-            final Goal onwards = walkOnwardsGoal(feet);
-            if (onwards == null) {
-                return null;
-            }
-            this.goal = onwards;
-            this.onwardLegs++;
             this.walkingOnwards = true;
             // it ends on ground nobody has measured yet, which gets its own two walks to measured spots
             this.relocations = 0;
-            what = (afterCircling
-                    ? "the flight here went in circles, walking on towards the goal before taking off again"
-                    : spotsSpent
-                    ? "the spots around here have been tried twice already, walking on towards the goal instead"
-                    : "no spot around here works either, walking on towards the goal to look further")
-                    + " (leg " + this.onwardLegs + " of " + MAX_ONWARD_LEGS + ")";
         }
         this.state = State.WALK_TO_LAUNCH;
         this.lastRungTick = ctx.player().tickCount;
@@ -1345,7 +1408,141 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
                         ? " (" + this.lastSpotsSkipped + " columns passed over next to a launch made in the last minute)"
                         : "",
                 this.goal));
-        return new PathingCommand(this.goal, PathingCommandType.SET_GOAL_AND_PATH);
+        return walkCommand();
+    }
+
+    /**
+     * The dig-out rung, over as many ticks as the search needs: it keeps its search between ticks (see
+     * {@link DigOutSearch}), pauses Baritone while it goes on, and starts the leg to the floor it finds. The search
+     * starts over only when the player has moved far from where it began or the destination changed. When it ends
+     * without a floor the ladder moves on, and the journal says whether that is because the terrain could not be
+     * judged (unloaded chunks) or because everything in reach was judged and there is nothing.
+     */
+    private PathingCommand continueDigOut(BetterBlockPos feet) {
+        final BetterBlockPos dest = this.behavior != null ? this.behavior.destination : null;
+        if (this.digSearch != null) {
+            final int dx = feet.x - this.digSearch.origin().x;
+            final int dz = feet.z - this.digSearch.origin().z;
+            if (dx * dx + dz * dz > DIG_OUT_RESTART_BLOCKS * DIG_OUT_RESTART_BLOCKS || !DigOutSearch.sameGoal(dest, this.digSearch.goal())) {
+                FlightLog.log("dig-out: the search starts over, the player moved or the destination changed (it had reached ring " + this.digSearch.ring() + ")");
+                this.digSearch = null;
+            }
+        }
+        if (this.digSearch == null && this.digFailedAt != null) {
+            final int fx = feet.x - this.digFailedAt.x;
+            final int fz = feet.z - this.digFailedAt.z;
+            final boolean stillThere = fx * fx + fz * fz <= DIG_OUT_RESTART_BLOCKS * DIG_OUT_RESTART_BLOCKS && DigOutSearch.sameGoal(dest, this.digFailedGoal);
+            final boolean fresh = this.digFailedStatus == DigOutSearch.Status.NOTHING || ctx.player().tickCount - this.digFailedTick < DIG_OUT_UNKNOWN_RECHECK_TICKS;
+            if (stillThere && fresh) {
+                return null;
+            }
+            this.digFailedAt = null;
+        }
+        if (this.digSearch == null) {
+            final boolean nether = ctx.world().dimension() == Level.NETHER;
+            this.digSearch = new DigOutSearch(ctx, feet, dest, nether, (x, z) -> nearRecentLaunch(x, z) || nearFailedDigOut(x, z), this::lavaNear);
+            this.digSearchLogTick = ctx.player().tickCount;
+            this.digStartLogged = false;
+        }
+        final DigOutSearch search = this.digSearch;
+        final DigOutSearch.Status status = search.step(DIG_OUT_TICK_BUDGET_NANOS);
+        if (!this.digStartLogged && search.feetMeasured()) {
+            this.digStartLogged = true;
+            FlightLog.log("dig-out: search started from " + feet + ", " + digOutFeetText(search));
+        }
+        if (status == DigOutSearch.Status.INCOMPLETE) {
+            if (ctx.player().tickCount - this.digSearchLogTick >= DIG_OUT_PROGRESS_REPORT_TICKS) {
+                this.digSearchLogTick = ctx.player().tickCount;
+                FlightLog.log(String.format(Locale.ROOT, "dig-out: INCOMPLETE SEARCH, going on: ring %d of %d, %d columns, %d floods, %.0f ms so far, worst tick %.1f ms%s",
+                        search.ring(), DigOutSearch.MAX_RADIUS, search.examined(), search.floods(), search.millis(), search.worstTickMillis(),
+                        search.best() != null ? ", a floor already qualifies" : ""));
+            }
+            return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+        }
+        this.digSearch = null;
+        if (status != DigOutSearch.Status.FOUND) {
+            FlightLog.log(String.format(Locale.ROOT, "dig-out: %s within %d blocks of %s (%s; rings %d to %d, %d columns, %d floods, %.0f ms, worst tick %.1f ms)",
+                    status == DigOutSearch.Status.UNKNOWN_TERRAIN
+                            ? "UNKNOWN TERRAIN: nothing qualifies, and part of the terrain is in chunks that are not loaded, so it cannot be judged"
+                            : "NOTHING: everything in reach was judged and no floor qualifies",
+                    search.ring() - 1, feet, digOutFeetText(search), search.firstRing(), search.ring() - 1, search.examined(), search.floods(), search.millis(), search.worstTickMillis()));
+            this.digFailedAt = feet;
+            this.digFailedGoal = dest;
+            this.digFailedTick = ctx.player().tickCount;
+            this.digFailedStatus = status;
+            return null;
+        }
+        final DigOutSearch.Found found = search.best();
+        final BetterBlockPos floor = found.floor();
+        FlightLog.log(String.format(Locale.ROOT, "dig-out: the most open floor, %s, from %s: %s (feet: %s), searched to ring %d (%d columns, %d floods, %.0f ms, worst tick %.1f ms)",
+                floor, feet,
+                found.local() ? found.measure() + "/" + OpenAir.LOCAL_SAMPLES + " local air" : found.measure() + " connected air cells",
+                found.local() ? search.ownLocal() + "/" + OpenAir.LOCAL_SAMPLES : search.ownSize() + " connected air cells",
+                search.ring() - 1, search.examined(), search.floods(), search.millis(), search.worstTickMillis()));
+        this.goal = new GoalBlock(floor.x, floor.y, floor.z);
+        this.digOutTarget = new int[]{floor.x, floor.z};
+        this.digOutLegs++;
+        this.diggingOut = true;
+        this.walkingOnwards = true;
+        this.relocations = 0;
+        this.digOutStartTick = ctx.player().tickCount;
+        this.digProgressBest = Double.POSITIVE_INFINITY;
+        this.digProgressAt = feet;
+        this.digProgressTick = ctx.player().tickCount;
+        this.digProgressReportTick = ctx.player().tickCount;
+        BoundedDigCalculationContext.resetStats();
+        this.state = State.WALK_TO_LAUNCH;
+        this.lastRungTick = ctx.player().tickCount;
+        this.takeoffStallTicks = 0;
+        takeoffProgressReset();
+        logDirect("Nowhere to take off from here, digging out to a more open spot (dig-out leg " + this.digOutLegs + " of " + MAX_DIG_OUT_LEGS + ").");
+        FlightLog.log(String.format(Locale.ROOT, "relocate: from %s (measured walks %d/%d, legs %d/%d), dig-out leg %d of %d: %s",
+                feet, this.relocations, MAX_RELOCATIONS, this.onwardLegs, MAX_ONWARD_LEGS, this.digOutLegs, MAX_DIG_OUT_LEGS, this.goal));
+        return walkCommand();
+    }
+
+    /** What the search measured at the feet and which comparison that made it use, for the journal. */
+    private static String digOutFeetText(DigOutSearch search) {
+        if (!search.feetMeasured()) {
+            return "the air at the feet was not measured yet";
+        }
+        return search.local()
+                ? "LOCAL comparison, the air at the feet is already open: " + search.ownLocal() + "/" + OpenAir.LOCAL_SAMPLES + " local air at the feet, " + search.neededLocal() + " needed"
+                : "CLOSED REGION at the feet: " + search.ownSize() + " connected air cells, looking for an open region apart from it";
+    }
+
+    /**
+     * A goal being set does not prove the bot is getting anywhere: this measures it. The distance to the target
+     * dropping is progress, being somewhere else is not (that would let a bot circle forever); none for
+     * {@link #DIG_OUT_NO_PROGRESS_TICKS} ticks and the target is given up on and remembered as tried. Reported to the
+     * journal as PROGRESS. {@code null} while the leg is still getting somewhere.
+     */
+    private PathingCommand digOutProgress(BetterBlockPos feet) {
+        final int now = ctx.player().tickCount;
+        final double distance = this.goal.heuristic(feet.x, feet.y, feet.z);
+        final double moved = Math.hypot(feet.x - this.digProgressAt.x, feet.z - this.digProgressAt.z);
+        if (distance < this.digProgressBest - 0.5) {
+            this.digProgressBest = Math.min(this.digProgressBest, distance);
+            this.digProgressAt = feet;
+            this.digProgressTick = now;
+        }
+        if (now - this.digProgressReportTick >= DIG_OUT_PROGRESS_REPORT_TICKS) {
+            this.digProgressReportTick = now;
+            FlightLog.log(String.format(Locale.ROOT, "PROGRESS dig-out leg %d: at %s, distance to the target %.1f (best %.1f), %.0f blocks from where the window started, %d ticks since progress",
+                    this.digOutLegs, feet, distance, this.digProgressBest, moved, now - this.digProgressTick));
+        }
+        if (now - this.digProgressTick > DIG_OUT_NO_PROGRESS_TICKS) {
+            FlightLog.log(String.format(Locale.ROOT, "NO PATH: dig-out target %d %d: no progress for %d ticks, at %s, best distance %.1f; remembered as tried, on to the next",
+                    this.digOutTarget[0], this.digOutTarget[1], now - this.digProgressTick, feet, this.digProgressBest));
+            this.goal = null;
+            walkGotNowhere();
+            return standingTakeoff();
+        }
+        return null;
+    }
+
+    private PathingCommand walkCommand() {
+        return new PathingCommandContext(this.goal, PathingCommandType.SET_GOAL_AND_PATH, new BoundedDigCalculationContext(baritone));
     }
 
     /**
@@ -1354,11 +1551,15 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
      * in the {@link #MAX_ONWARD_LEGS} count, and past that the ladder ends.
      */
     private void walkGotNowhere() {
+        if (this.diggingOut && this.digOutTarget != null) {
+            rememberTried(this.digOutTarget[0], this.digOutTarget[1]);
+            this.digOutTarget = null;
+            logDigOutLeg("NO PATH: got nowhere");
+        }
         this.relocations = MAX_RELOCATIONS;
         this.takeoffStage = Stage.RELOCATE;
     }
 
-    /** A point {@link #TAKEOFF_WALK_ONWARDS} blocks towards the destination, or {@code null} without one. */
     private Goal walkOnwardsGoal(BetterBlockPos feet) {
         final BetterBlockPos dest = this.behavior != null ? this.behavior.destination : null;
         if (dest == null) {
@@ -1375,6 +1576,49 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
                 feet.x + (int) Math.round(dx / len * reach),
                 feet.z + (int) Math.round(dz / len * reach)
         );
+    }
+
+    private void logDigOutLeg(String how) {
+        FlightLog.log(String.format(Locale.ROOT, "dig-out: leg %d of %d %s after %d ticks; %s",
+                this.digOutLegs, MAX_DIG_OUT_LEGS, how, ctx.player().tickCount - this.digOutStartTick, BoundedDigCalculationContext.stats()));
+    }
+
+    /** The one definition of a floor a takeoff can start from: a runway that measures clear, and open air over it. */
+    private boolean isLaunchable(BetterBlockPos surface) {
+        final int rise = launchRise(surface);
+        return rise >= 0 && rise <= TAKEOFF_OPEN_MAX_RISE && hasOpenSkyAbove(surface);
+    }
+
+    private void rememberTried(int x, int z) {
+        if (this.failedDigOuts.size() >= MAX_TRIED_TARGETS) {
+            this.failedDigOuts.removeFirst();
+        }
+        this.failedDigOuts.addLast(new int[]{x, z});
+    }
+
+    private boolean nearFailedDigOut(int x, int z) {
+        for (int[] failed : this.failedDigOuts) {
+            final int dx = x - failed[0];
+            final int dz = z - failed[1];
+            if (dx * dx + dz * dz <= DIG_OUT_FAILED_RADIUS * DIG_OUT_FAILED_RADIUS) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean lavaNear(BlockPos at) {
+        final BlockPos.MutableBlockPos mut = new BlockPos.MutableBlockPos();
+        for (int dx = -DIG_OUT_LAVA_MARGIN; dx <= DIG_OUT_LAVA_MARGIN; dx++) {
+            for (int dy = -DIG_OUT_LAVA_MARGIN; dy <= DIG_OUT_LAVA_MARGIN; dy++) {
+                for (int dz = -DIG_OUT_LAVA_MARGIN; dz <= DIG_OUT_LAVA_MARGIN; dz++) {
+                    if (ctx.world().getBlockState(mut.set(at.getX() + dx, at.getY() + dy, at.getZ() + dz)).getBlock() == Blocks.LAVA) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -1693,6 +1937,12 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
         this.climbs = 0;
         this.digs = 0;
         this.onwardLegs = 0;
+        this.digOutLegs = 0;
+        this.digSearch = null;
+        this.digFailedAt = null;
+        this.failedDigOuts.clear();
+        this.digOutTarget = null;
+        this.diggingOut = false;
         this.lastRungTick = 0;
         this.takeoffRounds = 0;
         // ground a launch has just worked from is not ground to keep away from
@@ -1947,10 +2197,12 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
         columns.sort(Comparator.comparingInt(c -> c[0]));
 
         final List<Goal> spots = new ArrayList<>();
+        final List<Goal> open = new ArrayList<>();
         final List<Goal> lower = new ArrayList<>();
         int examined = 0;
         for (int[] column : columns) {
-            if (spots.size() >= TAKEOFF_RELOCATE_SPOTS || examined >= columnBudget) {
+            if (open.size() >= TAKEOFF_RELOCATE_SPOTS || examined >= columnBudget
+                    || (spots.size() >= TAKEOFF_RELOCATE_SPOTS && examined >= TAKEOFF_OPEN_SEARCH_COLUMNS)) {
                 break;
             }
             if (nearRecentLaunch(feet.x + column[1], feet.z + column[2])) {
@@ -1960,11 +2212,18 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
             }
             examined++;
             final BetterBlockPos surface = highestFloor(feet.x + column[1], feet.z + column[2], feet.y);
-            if (surface == null || !canLaunchFrom(surface)) {
+            final int rise = surface == null ? -1 : launchRise(surface);
+            if (rise < 0) {
                 continue;
             }
             if (surface.y >= feet.y) {
-                spots.add(new GoalBlock(surface.x, surface.y, surface.z));
+                final GoalBlock spot = new GoalBlock(surface.x, surface.y, surface.z);
+                if (spots.size() < TAKEOFF_RELOCATE_SPOTS) {
+                    spots.add(spot);
+                }
+                if (rise <= TAKEOFF_OPEN_MAX_RISE && hasOpenSkyAbove(surface)) {
+                    open.add(spot);
+                }
             } else {
                 lower.add(new GoalBlock(surface.x, surface.y, surface.z));
             }
@@ -1972,10 +2231,23 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
         // Downhill only when there is nothing else at all, and never alongside something better: these go into
         // a GoalComposite, which has no order, and the pathfinder simply satisfies whichever goal is cheapest
         // to reach - which downhill nearly always is.
+        if (!open.isEmpty()) {
+            return open;
+        }
         if (spots.isEmpty()) {
             return lower;
         }
         return spots;
+    }
+
+    private boolean hasOpenSkyAbove(BlockPos at) {
+        for (int dy = 4; dy < TAKEOFF_OPEN_HEIGHT; dy++) {
+            final BlockPos above = at.above(dy);
+            if (!isInBounds(ctx.world(), above) || !MovementHelper.fullyPassable(ctx, above)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -2557,7 +2829,13 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
         if (ctx.player() == null) {
             return;
         }
+        final boolean sameOrder = DigOutSearch.sameGoal(this.lastOrderDestination, new BetterBlockPos(destination));
+        this.lastOrderDestination = new BetterBlockPos(destination);
         this.onLostControl(false);
+        if (!sameOrder) {
+            this.digOutLegs = 0;
+            this.digSearch = null;
+        }
         this.predictingTerrain = ctx.player().level().dimension() == Level.NETHER && Baritone.settings().elytraPredictTerrain.value;
         this.allowTight = Baritone.settings().elytraAllowTightSpaces.value;
         this.allowAboveBuildLimit = Baritone.settings().elytraAllowAboveBuildLimit.value;
@@ -2783,6 +3061,100 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
         @Override
         public double breakCostMultiplierAt(int x, int y, int z, BlockState current) {
             return COST_INF;
+        }
+    }
+
+    /**
+     * Custom calculation context for a dig-out leg: it may break its way, but never obsidian, crying obsidian or a
+     * portal, never at or above {@link #NETHER_DIG_CEILING} in the Nether, and never within
+     * {@link #DIG_OUT_LAVA_MARGIN} blocks of lava. Whatever the player's own {@code blocksToDisallowBreaking}
+     * says still applies.
+     */
+    public static final class BoundedDigCalculationContext extends CalculationContext {
+
+        private static final java.util.concurrent.atomic.AtomicLong CHECKS = new java.util.concurrent.atomic.AtomicLong();
+        private static final java.util.concurrent.atomic.AtomicLong EXACT_SCANS = new java.util.concurrent.atomic.AtomicLong();
+        private static final java.util.concurrent.atomic.AtomicLong NANOS = new java.util.concurrent.atomic.AtomicLong();
+        private final boolean nether;
+        private final java.util.concurrent.ConcurrentHashMap<Long, Boolean> lavaInRegion = new java.util.concurrent.ConcurrentHashMap<>();
+
+        public BoundedDigCalculationContext(IBaritone baritone) {
+            super(baritone, true);
+            this.nether = baritone.getPlayerContext().world().dimension() == Level.NETHER;
+        }
+
+        static void resetStats() {
+            CHECKS.set(0);
+            EXACT_SCANS.set(0);
+            NANOS.set(0);
+        }
+
+        static String stats() {
+            return String.format(Locale.ROOT, "%d break checks, %d exact lava scans, %.1f ms in the lava test",
+                    CHECKS.get(), EXACT_SCANS.get(), NANOS.get() / 1e6);
+        }
+
+        @Override
+        public double breakCostMultiplierAt(int x, int y, int z, BlockState current) {
+            final double base = super.breakCostMultiplierAt(x, y, z, current);
+            if (base >= COST_INF) {
+                return COST_INF;
+            }
+            final Block block = current.getBlock();
+            if (block == Blocks.OBSIDIAN || block == Blocks.CRYING_OBSIDIAN || block == Blocks.NETHER_PORTAL) {
+                return COST_INF;
+            }
+            if (this.nether && y >= NETHER_DIG_CEILING) {
+                return COST_INF;
+            }
+            final long began = System.nanoTime();
+            final boolean lava = lavaWithinMargin(x, y, z);
+            NANOS.addAndGet(System.nanoTime() - began);
+            CHECKS.incrementAndGet();
+            return lava ? COST_INF : base;
+        }
+
+        private boolean lavaWithinMargin(int x, int y, int z) {
+            boolean anywhere = false;
+            for (int rx = (x - DIG_OUT_LAVA_MARGIN) >> 2; rx <= (x + DIG_OUT_LAVA_MARGIN) >> 2 && !anywhere; rx++) {
+                for (int ry = (y - DIG_OUT_LAVA_MARGIN) >> 2; ry <= (y + DIG_OUT_LAVA_MARGIN) >> 2 && !anywhere; ry++) {
+                    for (int rz = (z - DIG_OUT_LAVA_MARGIN) >> 2; rz <= (z + DIG_OUT_LAVA_MARGIN) >> 2 && !anywhere; rz++) {
+                        anywhere = lavaIn(rx, ry, rz);
+                    }
+                }
+            }
+            if (!anywhere) {
+                return false;
+            }
+            EXACT_SCANS.incrementAndGet();
+            for (int dx = -DIG_OUT_LAVA_MARGIN; dx <= DIG_OUT_LAVA_MARGIN; dx++) {
+                for (int dy = -DIG_OUT_LAVA_MARGIN; dy <= DIG_OUT_LAVA_MARGIN; dy++) {
+                    for (int dz = -DIG_OUT_LAVA_MARGIN; dz <= DIG_OUT_LAVA_MARGIN; dz++) {
+                        if (get(x + dx, y + dy, z + dz).getBlock() == Blocks.LAVA) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        private boolean lavaIn(int rx, int ry, int rz) {
+            final long key = BlockPos.asLong(rx, ry, rz);
+            final Boolean known = this.lavaInRegion.get(key);
+            if (known != null) {
+                return known;
+            }
+            boolean found = false;
+            for (int dx = 0; dx < 4 && !found; dx++) {
+                for (int dy = 0; dy < 4 && !found; dy++) {
+                    for (int dz = 0; dz < 4 && !found; dz++) {
+                        found = get((rx << 2) + dx, (ry << 2) + dy, (rz << 2) + dz).getBlock() == Blocks.LAVA;
+                    }
+                }
+            }
+            this.lavaInRegion.put(key, found);
+            return found;
         }
     }
 
