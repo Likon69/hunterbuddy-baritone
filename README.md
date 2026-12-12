@@ -6,14 +6,14 @@ From hb52 it also carries upstream Baritone's elytra flight in the Overworld and
 merge. The fork's own changes are in the elytra code, plus five small hooks outside it (items 12, 16, 30, 32 and 35).
 
 - Build: `./gradlew :fabric:build -Pmod_version=1.3.0-hbN-1.21.11`, output in
-  `dist/baritone-api-fabric-1.3.0-hbN-1.21.11.jar`. Current version: **hb53**.
+  `dist/baritone-api-fabric-1.3.0-hbN-1.21.11.jar`. Current version: **hb66**.
 - Logs: `#elytraChatSpam true` and `#chatDebug true`.
 - Patched native pathfinder: [Likon69/nether-pathfinder](https://github.com/Likon69/nether-pathfinder).
 
 ## Differences from upstream
 
 1. Arrival is judged by distance to the destination, not to the player, and a failing segment restarts from the player instead of landing short.
-2. Takeoff is a ladder (launch, climb, relocate, give up) sized by `liftHeight` and kept across restarts, instead of one jump-and-rocket that looped.
+2. Takeoff is a ladder (launch, climb, relocate, dig up, give up) sized by `liftHeight` and kept across restarts, instead of one jump-and-rocket that looped. Relocating walks to launch spots, then on towards the goal, then digs out (item 40).
 3. A 4-block node search that fails outright also retries with 2-block nodes (`elytraPathNodeAdaptive`).
 4. Landing spots are judged by block shape, never magma, fluid or bastion blocks, and away from piglin brutes.
 5. The path can be confined to a corridor of chunks pushed by another mod (`setPathCorridor`).
@@ -50,11 +50,15 @@ merge. The fork's own changes are in the elytra code, plus five small hooks outs
 36. Landing within 16 blocks of the destination ends the flight instead of starting the takeoff ladder again, and the landing search is announced once.
 37. When no landing spot passes the strict search under a ceiling, a relaxed pass accepts 3 blocks of air without the 9x9x9 bubble. When that fails too it sets down in place, or over lava lands on the nearest safe ground within 64 blocks, or flies on 96 blocks when there is none, instead of circling.
 38. The ledge takeoff pauses before it asks for its flight path, so a path that is ready at once no longer leaves it standing at the edge.
+39. In lava with the elytra open and moving less than `elytraLavaStallBlocks` in `elytraLavaStallTicks` ticks, the bot stops spending rockets and walks out at once, without waiting for `elytraLavaWalkOutSeconds`.
+40. A takeoff with no launch spot digs out towards open air, in at most four legs (`DigOutSearch`). A leg never breaks obsidian, crying obsidian or a portal, never breaks anything at or above y 120 in the Nether, and never breaks anything within 2 blocks of lava. A leg that makes no progress for 300 ticks is given up, and that spot is not tried again within 8 blocks.
+41. A destination inside solid rock is moved to the nearest open air before the solver aims at it (`OpenAir`). The search looks up and down the column, then in rings of up to 12 blocks, and keeps the 4-block cube it picks under y 120 in the Nether. A landing is never moved, and a destination in air stays where it is.
+42. In the Nether, routes go around bastions. Zones are found in loaded chunks and written into the solver as obstacles. A zone counts as a bastion when it holds gilded blackstone or blackstone stairs, slabs or walls, or is larger than a ruined portal. The settings are `elytraBastionAvoidance` and four others, below.
 
-Items 3, 5 and 10 act in the search that runs on the plain native context: the Nether by default, and the Overworld and
+Items 3, 5, 10 and 42 act in the search that runs on the plain native context: the Nether by default, and the Overworld and
 End only with upstream's `elytraAllowAboveBuildLimit` off. With it on (its default), Overworld and End searches go
-through upstream's `BuildLimitPathFinder`, which calls the context directly, so they get no corridor, no legs and no
-2-block retry.
+through upstream's `BuildLimitPathFinder`, which calls the context directly, so they get no corridor, no legs, no
+2-block retry and no bastion routing.
 
 ## Settings added by this fork
 
@@ -69,10 +73,17 @@ through upstream's `BuildLimitPathFinder`, which calls the context directly, so 
 | `elytraPathColor` | red | Colour of the rendered flight path |
 | `elytraLandOnAnySolid` | `true` | Land on any solid top face, not just netherrack and gravel |
 | `elytraLandingBastionRadius` | `48` | Piglin brute radius that rejects a landing spot |
+| `elytraBastionAvoidance` | `true` | Route around bastions in the Nether |
+| `elytraRenderBastionZones` | `true` | Draw the bastion zones that were found |
+| `elytraBastionZoneMargin` | `4` | Margin added around each bastion zone |
+| `elytraBastionMergeDistance` | `24` | Bastion pieces this close to each other become one zone |
+| `elytraBastionMaxZoneSize` | `128` | Largest size a merged zone may grow to |
 | `elytraFireworkBoostMultiplier` | `1.5` | Firework acceleration the flight simulation assumes |
 | `elytraFireworkExtraBoostTicks` | `0` | Ticks a boost lasts beyond the rocket's own lifetime |
 | `elytraPathLegLength` | `128` | How far ahead a search aims on a long, straight destination, in blocks |
 | `elytraLavaWalkOutSeconds` | `10` | Seconds in lava before the takeoff gives up on the elytra and walks out |
+| `elytraLavaStallTicks` | `20` | Ticks over which an open elytra in lava is checked for moving; `0` turns the check off |
+| `elytraLavaStallBlocks` | `1.5` | Moving less than this many blocks in that time counts as stuck, and the bot walks out |
 | `obsidianReserve` | `25` | Obsidian never spent by a pillar, a bridge or anything else Baritone places |
 | `elytraCirclingSeconds` | `5` | Seconds circling one spot with failing searches before setting down and walking on |
 | `elytraPathDetourRatio` | `1.6` | How much a 4-block path may wander before a 2-block search is tried against it |
